@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -118,7 +119,8 @@ func (s *Session) Open() error {
 	if err != nil {
 		return err
 	}
-	e, err := s.onEvent(mt, m)
+	hb := &gatewayHeartbeat{conn: s.wsConn}
+	e, err := s.onEvent(mt, m, hb, true)
 	if err != nil {
 		return err
 	}
@@ -179,21 +181,33 @@ func (s *Session) Open() error {
 		s.State = state
 	}
 
-	// Now Discord should send us a READY or RESUMED packet.
-	mt, m, err = s.wsConn.ReadMessage()
-	if err != nil {
+	listening := make(chan interface{})
+	defer func() {
+		if err != nil {
+			close(listening)
+		}
+	}()
+	interval := h.HeartbeatInterval * time.Millisecond
+	if interval <= 0 {
+		err = errors.New("invalid gateway heartbeat interval")
 		return err
+	}
+	go s.heartbeat(hb, listening, interval)
+	for {
+		mt, m, err = s.wsConn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		e, err = s.onEvent(mt, m, hb, true)
+		if err != nil {
+			return err
+		}
+		if e.Type == "READY" || e.Type == "RESUMED" {
+			break
+		}
 	}
 	if err = s.wsConn.SetReadDeadline(time.Time{}); err != nil {
 		return err
-	}
-	e, err = s.onEvent(mt, m)
-	if err != nil {
-		return err
-	}
-	if e.Type != `READY` && e.Type != `RESUMED` {
-		// This is not fatal, but it does not follow their API documentation.
-		s.log(LogWarning, "Expected READY/RESUMED, instead got:\n%#v\n", e)
 	}
 	s.log(LogInformational, "First Packet:\n%#v\n", e)
 
@@ -210,11 +224,11 @@ func (s *Session) Open() error {
 	// Create listening chan outside of listen, as it needs to happen inside the
 	// mutex lock and needs to exist before calling heartbeat and listen
 	// go rountines.
-	s.listening = make(chan interface{})
+	s.listening = listening
+	s.DataReady = true
 
 	// Start sending heartbeats and reading messages from Discord.
-	go s.heartbeat(s.wsConn, s.listening, h.HeartbeatInterval)
-	go s.listen(s.wsConn, s.listening)
+	go s.listen(hb, listening)
 
 	s.log(LogInformational, "exiting")
 	return nil
@@ -222,7 +236,8 @@ func (s *Session) Open() error {
 
 // listen polls the websocket connection for events, it will stop when the
 // listening channel is closed, or an error occurs.
-func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
+func (s *Session) listen(hb *gatewayHeartbeat, listening <-chan interface{}) {
+	wsConn := hb.conn
 
 	s.log(LogInformational, "called")
 
@@ -244,9 +259,12 @@ func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
 				s.log(LogWarning, "error reading from gateway %s websocket, %s", s.gateway, err)
 				// There has been an error reading, close the websocket so that
 				// OnDisconnect event is emitted.
-				err := s.Close()
+				err := s.closeGateway(websocket.CloseServiceRestart, wsConn)
 				if err != nil {
 					s.log(LogWarning, "error closing session connection, %s", err)
+					if err == ErrWSAlreadyOpen {
+						return
+					}
 				}
 
 				s.log(LogInformational, "calling reconnect() now")
@@ -262,75 +280,76 @@ func (s *Session) listen(wsConn *websocket.Conn, listening <-chan interface{}) {
 			return
 
 		default:
-			s.onEvent(messageType, message)
+			s.onEvent(messageType, message, hb, false)
 
 		}
 	}
 }
 
 type heartbeatOp struct {
-	Op   int   `json:"op"`
-	Data int64 `json:"d"`
+	Op   int    `json:"op"`
+	Data *int64 `json:"d"`
 }
 
 type helloOp struct {
 	HeartbeatInterval time.Duration `json:"heartbeat_interval"`
 }
 
-// FailedHeartbeatAcks is the Number of heartbeat intervals to wait until forcing a connection restart.
+// Deprecated: the gateway reconnects after one missed acknowledgment.
 const FailedHeartbeatAcks time.Duration = 5 * time.Millisecond
 
 // HeartbeatLatency returns the latency between heartbeat acknowledgement and heartbeat send.
 func (s *Session) HeartbeatLatency() time.Duration {
-
+	s.RLock()
+	defer s.RUnlock()
+	s.wsMutex.Lock()
+	defer s.wsMutex.Unlock()
 	return s.LastHeartbeatAck.Sub(s.LastHeartbeatSent)
-
 }
 
-// heartbeat sends regular heartbeats to Discord so it knows the client
-// is still connected.  If you do not send these heartbeats Discord will
-// disconnect the websocket connection after a few seconds.
-func (s *Session) heartbeat(wsConn *websocket.Conn, listening <-chan interface{}, heartbeatIntervalMsec time.Duration) {
+// gatewayHeartbeat tracks outstanding heartbeats for one socket under wsMutex.
+type gatewayHeartbeat struct {
+	conn        *websocket.Conn
+	outstanding bool
+}
 
-	s.log(LogInformational, "called")
-
-	if listening == nil || wsConn == nil {
-		return
+func (s *Session) sendHeartbeat(hb *gatewayHeartbeat, scheduled bool) error {
+	s.wsMutex.Lock()
+	defer s.wsMutex.Unlock()
+	if scheduled && hb.outstanding {
+		return errors.New("gateway heartbeat was not acknowledged")
 	}
+	var seq *int64
+	if n := atomic.LoadInt64(s.sequence); n != 0 {
+		seq = &n
+	}
+	now := time.Now().UTC()
+	if err := hb.conn.SetWriteDeadline(now.Add(5 * time.Second)); err != nil {
+		return err
+	}
+	if err := hb.conn.WriteJSON(heartbeatOp{1, seq}); err != nil {
+		return err
+	}
+	hb.outstanding = true
+	s.LastHeartbeatSent = now
+	return hb.conn.SetWriteDeadline(time.Time{})
+}
 
-	var err error
-	ticker := time.NewTicker(heartbeatIntervalMsec * time.Millisecond)
-	defer ticker.Stop()
-
+func (s *Session) heartbeat(hb *gatewayHeartbeat, listening <-chan interface{}, interval time.Duration) {
+	timer := time.NewTimer(time.Duration(rand.Int63n(int64(interval))))
+	defer timer.Stop()
 	for {
-		s.RLock()
-		last := s.LastHeartbeatAck
-		s.RUnlock()
-		sequence := atomic.LoadInt64(s.sequence)
-		s.log(LogDebug, "sending gateway websocket heartbeat seq %d", sequence)
-		s.wsMutex.Lock()
-		s.LastHeartbeatSent = time.Now().UTC()
-		err = wsConn.WriteJSON(heartbeatOp{1, sequence})
-		s.wsMutex.Unlock()
-		if err != nil || time.Now().UTC().Sub(last) > (heartbeatIntervalMsec*FailedHeartbeatAcks) {
-			if err != nil {
-				s.log(LogError, "error sending heartbeat to gateway %s, %s", s.gateway, err)
-			} else {
-				s.log(LogError, "haven't gotten a heartbeat ACK in %v, triggering a reconnection", time.Now().UTC().Sub(last))
-			}
-			s.Close()
-			s.reconnect()
-			return
-		}
-		s.Lock()
-		s.DataReady = true
-		s.Unlock()
-
 		select {
-		case <-ticker.C:
-			// continue loop and send heartbeat
 		case <-listening:
 			return
+		case <-timer.C:
+			if err := s.sendHeartbeat(hb, true); err != nil {
+				s.log(LogWarning, "gateway heartbeat failed: %v", err)
+				hb.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseServiceRestart, ""), time.Now().Add(time.Second))
+				hb.conn.Close()
+				return
+			}
+			timer.Reset(interval)
 		}
 	}
 }
@@ -569,7 +588,7 @@ func (s *Session) requestGuildMembers(data requestGuildMembersData) (err error) 
 //
 // If you use the AddHandler() function to register a handler for the
 // "OnEvent" event then all events will be passed to that handler.
-func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
+func (s *Session) onEvent(messageType int, message []byte, hb *gatewayHeartbeat, opening bool) (*Event, error) {
 
 	var err error
 	var reader io.Reader
@@ -608,11 +627,10 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Must respond with a heartbeat packet within 5 seconds
 	if e.Operation == 1 {
 		s.log(LogInformational, "sending heartbeat in response to Op1")
-		s.wsMutex.Lock()
-		err = s.wsConn.WriteJSON(heartbeatOp{1, atomic.LoadInt64(s.sequence)})
-		s.wsMutex.Unlock()
+		err = s.sendHeartbeat(hb, false)
 		if err != nil {
 			s.log(LogError, "error sending heartbeat in response to Op1")
+			hb.conn.Close()
 			return e, err
 		}
 
@@ -622,6 +640,9 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Reconnect
 	// Must immediately disconnect from gateway and reconnect to new gateway.
 	if e.Operation == 7 {
+		if opening {
+			return e, errors.New("gateway requested reconnect during handshake")
+		}
 		s.log(LogInformational, "Closing and reconnecting in response to Op7")
 		s.CloseWithCode(websocket.CloseServiceRestart)
 		s.reconnect()
@@ -632,7 +653,9 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	// Must respond with a Identify packet.
 	if e.Operation == 9 {
 		s.log(LogInformational, "Closing and reconnecting in response to Op9")
-		s.CloseWithCode(websocket.CloseServiceRestart)
+		if !opening {
+			s.CloseWithCode(websocket.CloseServiceRestart)
+		}
 
 		var resumable bool
 		if err := json.Unmarshal(e.RawData, &resumable); err != nil {
@@ -647,6 +670,9 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 			atomic.StoreInt64(s.sequence, 0)
 		}
 
+		if opening {
+			return e, errors.New("gateway rejected session during handshake")
+		}
 		s.reconnect()
 		return e, nil
 	}
@@ -657,9 +683,18 @@ func (s *Session) onEvent(messageType int, message []byte) (*Event, error) {
 	}
 
 	if e.Operation == 11 {
-		s.Lock()
-		s.LastHeartbeatAck = time.Now().UTC()
-		s.Unlock()
+		s.wsMutex.Lock()
+		hb.outstanding = false
+		s.wsMutex.Unlock()
+		if !opening {
+			s.Lock()
+		}
+		if s.wsConn == hb.conn {
+			s.LastHeartbeatAck = time.Now().UTC()
+		}
+		if !opening {
+			s.Unlock()
+		}
 		s.log(LogDebug, "got heartbeat ACK")
 		return e, nil
 	}
@@ -720,10 +755,10 @@ type voiceChannelJoinOp struct {
 
 // ChannelVoiceJoin joins the session user to a voice channel.
 //
-//    gID     : Guild ID of the channel to join.
-//    cID     : Channel ID of the channel to join.
-//    mute    : If true, you will be set to muted upon joining.
-//    deaf    : If true, you will be set to deafened upon joining.
+//	gID     : Guild ID of the channel to join.
+//	cID     : Channel ID of the channel to join.
+//	mute    : If true, you will be set to muted upon joining.
+//	deaf    : If true, you will be set to deafened upon joining.
 func (s *Session) ChannelVoiceJoin(gID, cID string, mute, deaf bool) (voice *VoiceConnection, err error) {
 
 	s.log(LogInformational, "called")
@@ -767,10 +802,10 @@ func (s *Session) ChannelVoiceJoin(gID, cID string, mute, deaf bool) (voice *Voi
 //
 // This should only be used when the VoiceServerUpdate will be intercepted and used elsewhere.
 //
-//    gID     : Guild ID of the channel to join.
-//    cID     : Channel ID of the channel to join, leave empty to disconnect.
-//    mute    : If true, you will be set to muted upon joining.
-//    deaf    : If true, you will be set to deafened upon joining.
+//	gID     : Guild ID of the channel to join.
+//	cID     : Channel ID of the channel to join, leave empty to disconnect.
+//	mute    : If true, you will be set to muted upon joining.
+//	deaf    : If true, you will be set to deafened upon joining.
 func (s *Session) ChannelVoiceJoinManual(gID, cID string, mute, deaf bool) (err error) {
 
 	s.log(LogInformational, "called")
@@ -963,10 +998,18 @@ func (s *Session) Close() error {
 // CloseWithCode closes a websocket using the provided closeCode and stops all
 // listening/heartbeat goroutines.
 // TODO: Add support for Voice WS/UDP connections
-func (s *Session) CloseWithCode(closeCode int) (err error) {
+func (s *Session) CloseWithCode(closeCode int) error {
+	return s.closeGateway(closeCode, nil)
+}
+
+func (s *Session) closeGateway(closeCode int, expected *websocket.Conn) (err error) {
 
 	s.log(LogInformational, "called")
 	s.Lock()
+	if expected != nil && s.wsConn != expected {
+		s.Unlock()
+		return ErrWSAlreadyOpen
+	}
 
 	s.DataReady = false
 
@@ -985,7 +1028,7 @@ func (s *Session) CloseWithCode(closeCode int) (err error) {
 		// To cleanly close a connection, a client should send a close
 		// frame and wait for the server to close the connection.
 		s.wsMutex.Lock()
-		err := s.wsConn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(closeCode, ""))
+		err := s.wsConn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(closeCode, ""), time.Now().Add(time.Second))
 		s.wsMutex.Unlock()
 		if err != nil {
 			s.log(LogInformational, "error closing websocket, %s", err)
