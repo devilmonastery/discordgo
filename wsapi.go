@@ -111,6 +111,9 @@ func (s *Session) Open() error {
 
 	// The first response from Discord should be an Op 10 (Hello) Packet.
 	// When processed by onEvent the heartbeat goroutine will be started.
+	if err = s.wsConn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return err
+	}
 	mt, m, err := s.wsConn.ReadMessage()
 	if err != nil {
 		return err
@@ -179,6 +182,9 @@ func (s *Session) Open() error {
 	// Now Discord should send us a READY or RESUMED packet.
 	mt, m, err = s.wsConn.ReadMessage()
 	if err != nil {
+		return err
+	}
+	if err = s.wsConn.SetReadDeadline(time.Time{}); err != nil {
 		return err
 	}
 	e, err = s.onEvent(mt, m)
